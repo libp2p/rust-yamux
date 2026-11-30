@@ -1,5 +1,10 @@
 # 0.15.0
 
+- reject a stream opened by the remote with the reserved session ID 0.
+  A client used to accept a data or window update frame with the SYN flag on stream 0, since 0 is even
+  and therefore passed the check for server-opened streams. It now terminates the connection with a protocol error.
+  [PR 238](https://github.com/libp2p/rust-yamux/pull/238)
+
 - send stream resets with an error code, and report received resets as errors so the code reaches the application.
   `Stream::reset` sends a window update frame with the RST flag set, with the code in its length field.
   A plain drop keeps sending the data frame reset without a code, so existing peers are unaffected.
