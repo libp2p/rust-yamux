@@ -922,6 +922,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
         if tag == Tag::Ping || tag == Tag::GoAway {
             return id.is_session();
         }
+        // Stream ID 0 is reserved for the session and never names a stream.
+        if id.is_session() {
+            return false;
+        }
         match self.mode {
             Mode::Client => id.is_server(),
             Mode::Server => id.is_client(),
@@ -1087,5 +1091,46 @@ mod tests {
             _ => panic!("connection should be active"),
         };
         assert!(frame.is_none(), "no frame after a completed close");
+    }
+
+    /// Stream ID 0 is reserved for the session, so the remote may not open
+    /// a stream with it, whether with a data or a window update frame.
+    #[test]
+    fn syn_on_session_id_is_a_protocol_error() {
+        for mode in [Mode::Client, Mode::Server] {
+            let syn_frames: [Frame<()>; 2] = [
+                {
+                    let mut frame = Frame::data(CONNECTION_ID, Vec::new()).unwrap();
+                    frame.header_mut().syn();
+                    frame.into()
+                },
+                {
+                    let mut frame = Frame::window_update(CONNECTION_ID, 0);
+                    frame.header_mut().syn();
+                    frame.into()
+                },
+            ];
+
+            for frame in syn_frames {
+                let (endpoint, _peer) = futures_ringbuf::Endpoint::pair(64, 64);
+                let mut conn = Connection::new(endpoint, Config::default(), mode);
+                let tag = frame.header().tag();
+
+                let action = match &mut conn.inner {
+                    ConnectionState::Active(active) => {
+                        active.on_frame(frame).expect("frame is processed")
+                    }
+                    _ => panic!("connection should be active"),
+                };
+
+                match action {
+                    Action::Terminate(f) => {
+                        assert_eq!(f.header().len().val(), 1, "protocol error code")
+                    }
+                    Action::New(_) => panic!("{mode:?} accepted a {tag:?} SYN on stream 0"),
+                    _ => panic!("{mode:?}: expected a protocol error for a {tag:?} SYN"),
+                }
+            }
+        }
     }
 }
