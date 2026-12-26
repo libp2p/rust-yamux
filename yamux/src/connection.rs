@@ -296,7 +296,8 @@ struct Active<T> {
     stream_receivers: SelectAll<TaggedStream<StreamId, mpsc::Receiver<StreamCommand>>>,
     no_streams_waker: Option<Waker>,
 
-    pending_read_frame: Option<Frame<()>>,
+    pending_pong: Option<Frame<()>>,
+    pending_terminate: Option<Frame<()>>,
     pending_write_frame: Option<Frame<()>>,
     new_outbound_stream_waker: Option<Waker>,
 
@@ -371,7 +372,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 Mode::Client => 1,
                 Mode::Server => 2,
             },
-            pending_read_frame: None,
+            pending_pong: None,
+            pending_terminate: None,
             pending_write_frame: None,
             new_outbound_stream_waker: None,
             rtt: rtt::Rtt::new(),
@@ -384,8 +386,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
         self.drop_all_streams();
 
         let pending_frames = self
-            .pending_read_frame
+            .pending_terminate
             .into_iter()
+            .chain(self.pending_pong)
             .chain(self.pending_write_frame)
             .collect::<VecDeque<Frame<()>>>();
         Closing::new(self.stream_receivers, pending_frames, self.socket)
@@ -414,8 +417,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 // Privilege pending `Pong` and `GoAway` `Frame`s
                 // over `Frame`s from the receivers.
                 if let Some(frame) = self
-                    .pending_read_frame
+                    .pending_terminate
                     .take()
+                    .or_else(|| self.pending_pong.take())
                     .or_else(|| self.pending_write_frame.take())
                 {
                     self.socket.start_send_unpin(frame)?;
@@ -460,31 +464,29 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 }
             }
 
-            if self.pending_read_frame.is_none() {
-                match self.socket.poll_next_unpin(cx) {
-                    Poll::Ready(Some(frame)) => {
-                        match self.on_frame(frame?)? {
-                            Action::None => {}
-                            Action::New(stream) => {
-                                log::trace!("{}: new inbound {} of {}", self.id, stream, self);
-                                return Poll::Ready(Ok(stream));
-                            }
-                            Action::Ping(f) => {
-                                log::trace!("{}/{}: pong", self.id, f.header().stream_id());
-                                self.pending_read_frame.replace(f.into());
-                            }
-                            Action::Terminate(f) => {
-                                log::trace!("{}: sending term", self.id);
-                                self.pending_read_frame.replace(f.into());
-                            }
+            match self.socket.poll_next_unpin(cx) {
+                Poll::Ready(Some(frame)) => {
+                    match self.on_frame(frame?)? {
+                        Action::None => {}
+                        Action::New(stream) => {
+                            log::trace!("{}: new inbound {} of {}", self.id, stream, self);
+                            return Poll::Ready(Ok(stream));
                         }
-                        continue;
+                        Action::Ping(f) => {
+                            log::trace!("{}/{}: pong", self.id, f.header().stream_id());
+                            self.pending_pong.replace(f.into());
+                        }
+                        Action::Terminate(f) => {
+                            log::trace!("{}: sending term", self.id);
+                            self.pending_terminate.replace(f.into());
+                        }
                     }
-                    Poll::Ready(None) => {
-                        return Poll::Ready(Err(ConnectionError::Closed));
-                    }
-                    Poll::Pending => {}
+                    continue;
                 }
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(ConnectionError::Closed));
+                }
+                Poll::Pending => {}
             }
 
             // If we make it this far, at least one of the above must have registered a waker.
@@ -1087,5 +1089,68 @@ mod tests {
             _ => panic!("connection should be active"),
         };
         assert!(frame.is_none(), "no frame after a completed close");
+    }
+
+    struct BlockedWrites {
+        read: Vec<u8>,
+        offset: usize,
+    }
+
+    impl futures::io::AsyncRead for BlockedWrites {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            let remaining = &this.read[this.offset..];
+            if remaining.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            this.offset += n;
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    impl futures::io::AsyncWrite for BlockedWrites {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn reads_continue_while_control_reply_is_blocked() {
+        let ping = Frame::ping(7);
+        let mut data_header = Header::<Data>::data(StreamId::new(1), 0);
+        data_header.syn();
+        let data = Frame::new(data_header);
+
+        let mut read = Vec::new();
+        read.extend_from_slice(&header::encode(ping.header()));
+        read.extend_from_slice(&header::encode(data.header()));
+
+        let socket = BlockedWrites { read, offset: 0 };
+        let mut conn = Connection::new(socket, Config::default(), Mode::Server);
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        match conn.poll_next_inbound(&mut cx) {
+            Poll::Ready(Some(Ok(stream))) => assert_eq!(stream.id(), StreamId::new(1)),
+            other => panic!("expected inbound stream, got {other:?}"),
+        }
     }
 }
